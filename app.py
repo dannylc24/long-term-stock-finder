@@ -15,34 +15,32 @@ import yfinance as yf
 
 from scanner import scan_market
 
-# A local snapshot protects completed results across ordinary Streamlit reruns.
-# Streamlit-hosted filesystems can be reset on a full app restart/redeploy, so
-# session_state remains the primary live-session store.
-RESULTS_FILE = Path("scan_results.csv")
-RESULTS_META_FILE = Path("scan_results_meta.json")
+# Keep the latest scan on the app server so it can be restored after a
+# Streamlit rerun or a browser reconnect (session_state alone is temporary).
+DATA_DIR = Path(__file__).resolve().parent
+RESULTS_FILE = DATA_DIR / "last_scan_results.csv"
+META_FILE = DATA_DIR / "last_scan_metadata.json"
 
 
-def save_scan_snapshot(frame: pd.DataFrame, symbol_count: int, scan_time: str) -> None:
+def save_scan_results(frame: pd.DataFrame, count: int, scanned_at: str) -> None:
     temp_csv = RESULTS_FILE.with_suffix(".csv.tmp")
-    temp_meta = RESULTS_META_FILE.with_suffix(".json.tmp")
+    temp_meta = META_FILE.with_suffix(".json.tmp")
     frame.to_csv(temp_csv, index=False)
-    temp_meta.write_text(json.dumps({
-        "universe_count": int(symbol_count),
-        "scan_time": scan_time,
-    }), encoding="utf-8")
     temp_csv.replace(RESULTS_FILE)
-    temp_meta.replace(RESULTS_META_FILE)
+    temp_meta.write_text(json.dumps({"universe_count": int(count), "scan_time": scanned_at}), encoding="utf-8")
+    temp_meta.replace(META_FILE)
 
 
-def load_scan_snapshot():
+def load_scan_results():
     if not RESULTS_FILE.exists():
         return pd.DataFrame(), 0, None
     try:
-        frame = pd.read_csv(RESULTS_FILE)
-        meta = json.loads(RESULTS_META_FILE.read_text(encoding="utf-8")) if RESULTS_META_FILE.exists() else {}
-        return frame, int(meta.get("universe_count", 0)), meta.get("scan_time")
+        saved = pd.read_csv(RESULTS_FILE)
+        metadata = json.loads(META_FILE.read_text(encoding="utf-8")) if META_FILE.exists() else {}
+        return saved, int(metadata.get("universe_count", 0)), metadata.get("scan_time")
     except Exception:
         return pd.DataFrame(), 0, None
+
 
 st.set_page_config(page_title="Long-Term Stock Finder v2", page_icon="📈", layout="wide")
 st.title("📈 Long-Term Stock Finder v2.0")
@@ -69,14 +67,10 @@ with st.sidebar:
     st.caption("Finnhub free plans have request limits. A 250-stock scan may take several minutes. Daily scans must be started manually or scheduled; the phone dashboard does not run continuously.")
 
 if "rankings" not in st.session_state:
-    saved_df, saved_count, saved_time = load_scan_snapshot()
+    saved_df, saved_count, saved_time = load_scan_results()
     st.session_state.rankings = saved_df
     st.session_state.universe_count = saved_count
     st.session_state.scan_time = saved_time
-if "universe_count" not in st.session_state:
-    st.session_state.universe_count = 0
-if "scan_time" not in st.session_state:
-    st.session_state.scan_time = None
 
 c1, c2 = st.columns([1, 3])
 with c1:
@@ -103,6 +97,11 @@ with c1:
                             use_container_width=True,
                             hide_index=True,
                         )
+                        # Save a checkpoint during the scan too, so a dropped
+                        # browser connection does not discard all completed rows.
+                        if done % 25 == 0 or done == total:
+                            checkpoint_time = time.strftime("%Y-%m-%d %H:%M:%S")
+                            save_scan_results(live_df, done, checkpoint_time)
                 df, count = scan_market(
                     max_symbols=int(universe_limit),
                     pause=float(pause),
@@ -111,19 +110,16 @@ with c1:
                     provider=provider,
                     api_key=finnhub_key,
                 )
-                completed_at = time.strftime("%Y-%m-%d %H:%M:%S")
-                st.session_state.rankings = df.copy()
+                st.session_state.rankings = df
                 st.session_state.universe_count = count
-                st.session_state.scan_time = completed_at
-                st.session_state.scan_completed = True
-                if not df.empty:
-                    try:
-                        save_scan_snapshot(df, count, completed_at)
-                    except Exception as save_exc:
-                        st.warning(f"Results are saved for this session, but the local backup could not be written: {save_exc}")
+                st.session_state.scan_time = time.strftime("%Y-%m-%d %H:%M:%S")
+                try:
+                    save_scan_results(df, count, st.session_state.scan_time)
+                    st.success("Scan results saved on the app server.")
+                except Exception as save_exc:
+                    st.error(f"Scan completed, but saving the results failed: {save_exc}")
                 progress.empty()
                 status.empty()
-                live_results.empty()
                 if diagnostics.get("fatal_error"):
                     st.error(f"Scan stopped early: {diagnostics['fatal_error']}")
                 else:
@@ -139,17 +135,12 @@ with c1:
                         st.info("Yahoo Finance is returning the HTTP 401 / Invalid Crumb error. Switch the provider to Finnhub and enter a Finnhub API key; changing scan size will not fix Yahoo's rejection.")
             except Exception as exc:
                 st.error(f"Scan failed: {exc}")
-# Render the completed scan on a clean Streamlit run. The results have already
-# been committed to session_state and the local snapshot before this rerun.
-if st.session_state.pop("scan_completed", False):
-    st.rerun()
-
 with c2:
     st.info("Scores are screening signals, not personalized investment advice or automatic buy recommendations.")
 
 df = st.session_state.rankings
 if not df.empty:
-    st.success(f"Showing {len(df):,} saved scan results.")
+    st.caption("Saved scan results restored from the app server.")
     st.caption(f"Last scan: {st.session_state.scan_time} | Symbols discovered: {st.session_state.universe_count:,} | Companies with usable data: {len(df):,}")
     a, b, c, d = st.columns(4)
     a.metric("Stocks analyzed", f"{len(df):,}")
