@@ -80,8 +80,10 @@ def _symbols_from_nasdaq_trader(max_symbols: int | None = None) -> list[str]:
     return symbols
 
 
-def get_us_universe(max_symbols: int | None = None) -> list[str]:
+def _symbols_from_nasdaq_screener(max_symbols: int | None = None) -> list[str]:
+    """Read Nasdaq's paginated screener feed as one source of US-listed symbols."""
     symbols: list[str] = []
+    seen: set[str] = set()
     offset = 0
     page_size = 500
     try:
@@ -99,7 +101,8 @@ def get_us_universe(max_symbols: int | None = None) -> list[str]:
             for row in rows:
                 symbol = _clean_symbol(row.get("symbol", ""))
                 name = row.get("name") or ""
-                if _is_common_stock(symbol, name) and symbol not in symbols:
+                if _is_common_stock(symbol, name) and symbol not in seen:
+                    seen.add(symbol)
                     symbols.append(symbol)
                     if max_symbols and len(symbols) >= max_symbols:
                         return symbols
@@ -108,13 +111,42 @@ def get_us_universe(max_symbols: int | None = None) -> list[str]:
             offset += page_size
             time.sleep(0.25)
     except (requests.RequestException, ValueError, TypeError, AttributeError):
-        symbols = []
+        # The Nasdaq Trader symbol directory below is an independent fallback.
+        return symbols
+    return symbols
+
+
+def get_us_universe(max_symbols: int | None = None) -> list[str]:
+    """
+    Build a broad US-listed common-stock universe.
+
+    Nasdaq Trader's two official symbol-directory files are the primary source.
+    Nasdaq's screener feed is then merged in to fill gaps. This avoids treating
+    a short/partial screener response (for example, only a few dozen symbols)
+    as the entire US market.
+    """
+    try:
+        directory_symbols = _symbols_from_nasdaq_trader(max_symbols=None)
+    except (requests.RequestException, ValueError, TypeError, IndexError):
+        directory_symbols = []
+    screener_symbols = _symbols_from_nasdaq_screener(max_symbols=None)
+
+    symbols: list[str] = []
+    seen: set[str] = set()
+    for symbol in directory_symbols + screener_symbols:
+        cleaned = _clean_symbol(symbol)
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            symbols.append(cleaned)
+            if max_symbols and len(symbols) >= max_symbols:
+                return symbols
+
     if symbols:
-        return symbols[:max_symbols] if max_symbols else symbols
-    fallback = _symbols_from_nasdaq_trader(max_symbols=max_symbols)
-    if fallback:
-        return fallback
-    raise RuntimeError("Could not retrieve the US stock ticker list from Nasdaq or Nasdaq Trader. Try again later.")
+        return symbols
+    raise RuntimeError(
+        "Could not retrieve US stock symbols from Nasdaq Trader or Nasdaq. "
+        "Check the app's network access and try again later."
+    )
 
 
 def _num(info: dict[str, Any], key: str) -> float | None:
@@ -201,20 +233,41 @@ def _build_record(symbol: str, info: dict[str, Any], diagnostics=None) -> dict[s
 
 
 def _finnhub_get(session: requests.Session, endpoint: str, symbol: str, api_key: str) -> dict[str, Any]:
-    response = session.get(
-        f"{FINNHUB_BASE}/{endpoint}",
-        params={"symbol": symbol, "metric": "all", "token": api_key},
-        timeout=20,
-    )
-    if response.status_code == 401:
-        raise RuntimeError("Finnhub rejected the API key (HTTP 401). Check the key and try again.")
-    if response.status_code == 429:
-        raise RuntimeError("Finnhub rate limit reached (HTTP 429). Increase the pause or wait before scanning again.")
-    response.raise_for_status()
-    data = response.json()
-    if not isinstance(data, dict):
-        raise RuntimeError("Finnhub returned an unexpected response.")
-    return data
+    # Finnhub's free tier limits requests per minute across endpoints.
+    # Pace EACH request (not merely each ticker), because one ticker uses
+    # both stock/metric and stock/profile2.
+    min_interval = 1.15
+    last_request = getattr(session, "_finnhub_last_request", 0.0)
+    wait = min_interval - (time.monotonic() - last_request)
+    if wait > 0:
+        time.sleep(wait)
+
+    url = f"{FINNHUB_BASE}/{endpoint}"
+    params = {"symbol": symbol, "metric": "all", "token": api_key}
+    for attempt in range(3):
+        session._finnhub_last_request = time.monotonic()
+        response = session.get(url, params=params, timeout=25)
+        if response.status_code == 401:
+            raise RuntimeError("Finnhub rejected the API key (HTTP 401). Check the key and try again.")
+        if response.status_code == 429:
+            if attempt == 2:
+                raise RuntimeError(
+                    "Finnhub rate limit reached (HTTP 429) after retries. "
+                    "Wait before scanning again or use a smaller scan."
+                )
+            retry_after = response.headers.get("Retry-After")
+            try:
+                delay = max(5.0, float(retry_after)) if retry_after else (10.0 * (attempt + 1))
+            except (TypeError, ValueError):
+                delay = 10.0 * (attempt + 1)
+            time.sleep(min(delay, 60.0))
+            continue
+        response.raise_for_status()
+        data = response.json()
+        if not isinstance(data, dict):
+            raise RuntimeError("Finnhub returned an unexpected response.")
+        return data
+    raise RuntimeError("Finnhub request failed after retries.")
 
 
 def _finnhub_record(symbol: str, session: requests.Session, api_key: str) -> dict[str, Any] | None:
@@ -284,7 +337,9 @@ def scan_market(max_symbols: int | None = None, pause: float = 0.15,
     if diagnostics is not None:
         diagnostics.setdefault("errors", [])
     session = requests.Session() if provider == "Finnhub" else None
+    attempted = 0
     for i, symbol in enumerate(symbols, start=1):
+        attempted = i
         result = analyze_stock(symbol, diagnostics, provider, api_key, session)
         if result:
             rows.append(result)
@@ -303,5 +358,5 @@ def scan_market(max_symbols: int | None = None, pause: float = 0.15,
         df = df.sort_values(["Score", "Coverage"], ascending=False).reset_index(drop=True)
     if diagnostics is not None:
         diagnostics["successful"] = len(rows)
-        diagnostics["attempted"] = len(symbols)
+        diagnostics["attempted"] = attempted
     return df, len(symbols)
