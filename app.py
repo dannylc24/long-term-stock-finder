@@ -110,14 +110,26 @@ if not df.empty:
     d.metric("Average score", f"{df['Score'].mean():.1f}/100")
 
     st.subheader("Ranked stock candidates")
-    min_score = st.slider("Minimum score", 0, 100, 60)
+    min_score = st.slider("Minimum score", 0, 100, 0, key="minimum_score_v2")
     sector_options = ["All"] + sorted(df["Sector"].dropna().unique().tolist())
     sector = st.selectbox("Sector", sector_options)
     filtered = df[df["Score"] >= min_score].copy()
     if sector != "All":
         filtered = filtered[filtered["Sector"] == sector]
+    # Always keep the scan results visible. If the chosen filters remove every
+    # row, explain why and show the unfiltered results rather than a blank table.
+    if filtered.empty:
+        st.warning(
+            f"No stocks match the current filters (minimum score {min_score}, sector: {sector}). "
+            "Showing all scanned stocks below. Lower the score filter or choose All sectors."
+        )
+        display_df = df
+    else:
+        st.caption(f"Showing {len(filtered):,} of {len(df):,} scanned stocks.")
+        display_df = filtered
+
     st.dataframe(
-        filtered.drop(columns=["Component Scores"], errors="ignore"),
+        display_df.drop(columns=["Component Scores"], errors="ignore"),
         use_container_width=True,
         hide_index=True,
         column_config={
@@ -134,13 +146,13 @@ if not df.empty:
     )
     st.download_button(
         "Download rankings CSV",
-        filtered.to_csv(index=False).encode("utf-8"),
+        display_df.to_csv(index=False).encode("utf-8"),
         file_name="long_term_stock_rankings.csv",
         mime="text/csv"
     )
 
     st.subheader("Valuation research")
-    selected = st.selectbox("Choose a stock to inspect", filtered["Ticker"].tolist() if not filtered.empty else df["Ticker"].tolist())
+    selected = st.selectbox("Choose a stock to inspect", display_df["Ticker"].tolist())
     row = df[df["Ticker"] == selected].iloc[0]
     v1, v2, v3, v4 = st.columns(4)
     v1.metric("Screen score", f"{row['Score']:.1f}/100")
