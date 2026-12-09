@@ -51,8 +51,8 @@ with st.sidebar:
     universe_limit = st.selectbox(
         "Scan size",
         [250, 500, 1000, 2500, 5000],
-        index=0,
-        help="The broad-market feed is paginated. A full scan can take a long time and may be rate-limited."
+        index=2,
+        help="The scanner merges Nasdaq Trader symbol directories with Nasdaq screener results. Larger scans take longer."
     )
     provider = st.selectbox("Fundamentals data provider", ["Finnhub", "Yahoo Finance"], index=0,
                             help="Finnhub is the alternative to Yahoo's currently failing fundamentals endpoint.")
@@ -62,9 +62,9 @@ with st.sidebar:
         type="password",
         help="Create a free API key at finnhub.io, then paste it here. You can also add FINNHUB_API_KEY to Streamlit Secrets."
     ) if provider == "Finnhub" else ""
-    default_pause = 2.1 if provider == "Finnhub" else 0.3
+    default_pause = 0.0 if provider == "Finnhub" else 0.3
     pause = st.slider("Pause between stock requests (seconds)", 0.0, 3.0, default_pause, 0.1)
-    st.caption("Finnhub free plans have request limits. A 250-stock scan may take several minutes. Daily scans must be started manually or scheduled; the phone dashboard does not run continuously.")
+    st.caption("The scanner now combines two official US ticker sources. Finnhub requests are paced individually to reduce rate limits; 1,000+ stocks can take a long time on a free plan. Daily scans must be started manually or scheduled; the phone dashboard does not run continuously.")
 
 if "rankings" not in st.session_state:
     saved_df, saved_count, saved_time = load_scan_results()
@@ -99,10 +99,15 @@ with c1:
                         )
                         # Save a checkpoint during the scan too, so a dropped
                         # browser connection does not discard all completed rows.
-                        if done % 25 == 0 or done == total:
+                        if done % 5 == 0 or done == total or diagnostics.get("fatal_error"):
                             checkpoint_time = time.strftime("%Y-%m-%d %H:%M:%S")
                             try:
                                 save_scan_results(live_df, done, checkpoint_time)
+                                # Mirror the checkpoint into session state as well,
+                                # so Streamlit reruns keep the newest partial results.
+                                st.session_state.rankings = live_df
+                                st.session_state.universe_count = done
+                                st.session_state.scan_time = checkpoint_time
                             except Exception as checkpoint_exc:
                                 # A checkpoint write must never abort the scan or
                                 # erase the live results from the current run.
@@ -153,7 +158,7 @@ with c1:
                         st.code("\n".join(diagnostics["errors"]))
                 if df.empty and not diagnostics.get("partial_rows"):
                     if provider == "Finnhub":
-                        st.info("Check the Finnhub API key and sample errors. HTTP 429 means the provider rate limit was reached; wait before retrying and use a smaller scan.")
+                        st.info("Check the Finnhub API key and sample errors. HTTP 429 means Finnhub temporarily limited requests. The scanner spaces individual Finnhub calls and retries a limited number of times; wait before retrying, and use a smaller scan if needed.")
                     else:
                         st.info("Yahoo Finance may be rejecting fundamentals requests. Switch to Finnhub and enter your Finnhub API key if Yahoo returns HTTP 401 / Invalid Crumb.")
             except Exception as exc:
