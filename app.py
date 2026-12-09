@@ -101,7 +101,12 @@ with c1:
                         # browser connection does not discard all completed rows.
                         if done % 25 == 0 or done == total:
                             checkpoint_time = time.strftime("%Y-%m-%d %H:%M:%S")
-                            save_scan_results(live_df, done, checkpoint_time)
+                            try:
+                                save_scan_results(live_df, done, checkpoint_time)
+                            except Exception as checkpoint_exc:
+                                # A checkpoint write must never abort the scan or
+                                # erase the live results from the current run.
+                                diagnostics["checkpoint_save_error"] = str(checkpoint_exc)
                 df, count = scan_market(
                     max_symbols=int(universe_limit),
                     pause=float(pause),
@@ -110,14 +115,33 @@ with c1:
                     provider=provider,
                     api_key=finnhub_key,
                 )
-                st.session_state.rankings = df
-                st.session_state.universe_count = count
-                st.session_state.scan_time = time.strftime("%Y-%m-%d %H:%M:%S")
-                try:
-                    save_scan_results(df, count, st.session_state.scan_time)
-                    st.success("Scan results saved on the app server.")
-                except Exception as save_exc:
-                    st.error(f"Scan completed, but saving the results failed: {save_exc}")
+                # Prefer the completed dataframe, but fall back to the live
+                # checkpoint if the scanner stopped before returning rows.
+                partial_rows = diagnostics.get("partial_rows", [])
+                if df.empty and partial_rows:
+                    df = pd.DataFrame(partial_rows)
+                    if "Score" in df.columns:
+                        df = df.sort_values(["Score", "Coverage"], ascending=False).reset_index(drop=True)
+                    st.warning("The scan ended before its final result was returned. Keeping the stocks collected during the scan.")
+
+                scan_timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
+                if not df.empty:
+                    st.session_state.rankings = df
+                    st.session_state.universe_count = count
+                    st.session_state.scan_time = scan_timestamp
+                    try:
+                        save_scan_results(df, count, scan_timestamp)
+                        st.success(f"Kept {len(df):,} stock results and saved the latest scan.")
+                    except Exception as save_exc:
+                        # Keep results in session even if the server filesystem
+                        # rejects a write; never clear the visible table.
+                        st.warning(f"Stocks are still displayed for this session, but the server could not save a checkpoint: {save_exc}")
+                elif not st.session_state.rankings.empty:
+                    st.warning("This scan returned no usable rows. Your previous saved stock results have been kept; they were not overwritten.")
+                else:
+                    st.warning("No usable stock records were returned. No new results were saved.")
+                if diagnostics.get("checkpoint_save_error"):
+                    st.warning(f"A mid-scan checkpoint could not be saved: {diagnostics['checkpoint_save_error']}")
                 progress.empty()
                 status.empty()
                 if diagnostics.get("fatal_error"):
@@ -127,12 +151,11 @@ with c1:
                 if diagnostics.get("errors"):
                     with st.expander("See sample data-request errors"):
                         st.code("\n".join(diagnostics["errors"]))
-                if df.empty:
-                    st.warning("No usable stock records were returned. The scanner is collecting errors instead of silently hiding them.")
+                if df.empty and not diagnostics.get("partial_rows"):
                     if provider == "Finnhub":
                         st.info("Check the Finnhub API key and sample errors. HTTP 429 means the provider rate limit was reached; wait before retrying and use a smaller scan.")
                     else:
-                        st.info("Yahoo Finance is returning the HTTP 401 / Invalid Crumb error. Switch the provider to Finnhub and enter a Finnhub API key; changing scan size will not fix Yahoo's rejection.")
+                        st.info("Yahoo Finance may be rejecting fundamentals requests. Switch to Finnhub and enter your Finnhub API key if Yahoo returns HTTP 401 / Invalid Crumb.")
             except Exception as exc:
                 st.error(f"Scan failed: {exc}")
 with c2:
