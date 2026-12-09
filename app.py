@@ -49,13 +49,26 @@ with c1:
     if st.button("🔄 Scan US stocks", type="primary", use_container_width=True):
         with st.spinner("Discovering symbols and retrieving company fundamentals. Large scans can take a while..."):
             try:
+                if provider == "Finnhub" and not finnhub_key.strip():
+                    st.error("Enter your Finnhub API key in the sidebar before starting the scan.")
+                    st.stop()
                 progress = st.progress(0, text="Starting stock scan...")
                 status = st.empty()
+                live_results = st.empty()
                 diagnostics = {}
                 def update_progress(done, total, symbol, usable):
                     fraction = done / total if total else 0
                     progress.progress(fraction, text=f"Checked {done:,}/{total:,} symbols")
                     status.caption(f"Latest: {symbol} · Usable companies: {usable:,}")
+                    partial_rows = diagnostics.get("partial_rows", [])
+                    if partial_rows and (done % 5 == 0 or done == total):
+                        live_df = pd.DataFrame(partial_rows)
+                        live_results.caption(f"Live results: {len(live_df):,} qualifying companies found so far")
+                        live_results.dataframe(
+                            live_df.drop(columns=["Component Scores"], errors="ignore").head(25),
+                            use_container_width=True,
+                            hide_index=True,
+                        )
                 df, count = scan_market(
                     max_symbols=int(universe_limit),
                     pause=float(pause),
@@ -69,14 +82,17 @@ with c1:
                 st.session_state.scan_time = time.strftime("%Y-%m-%d %H:%M:%S")
                 progress.empty()
                 status.empty()
-                st.success(f"Scan finished: {count:,} symbols discovered; {len(df):,} companies had usable fundamentals.")
+                if diagnostics.get("fatal_error"):
+                    st.error(f"Scan stopped early: {diagnostics['fatal_error']}")
+                else:
+                    st.success(f"Scan finished: {count:,} symbols discovered; {len(df):,} companies had usable fundamentals.")
                 if diagnostics.get("errors"):
                     with st.expander("See sample data-request errors"):
                         st.code("\n".join(diagnostics["errors"]))
                 if df.empty:
                     st.warning("No usable stock records were returned. The scanner is collecting errors instead of silently hiding them.")
                     if provider == "Finnhub":
-                        st.info("Check the Finnhub API key and the sample errors. HTTP 429 means the provider rate limit was reached; increase the pause and retry later.")
+                        st.info("Check the Finnhub API key and sample errors. HTTP 429 means the provider rate limit was reached; wait before retrying and use a smaller scan.")
                     else:
                         st.info("Yahoo Finance is returning the HTTP 401 / Invalid Crumb error. Switch the provider to Finnhub and enter a Finnhub API key; changing scan size will not fix Yahoo's rejection.")
             except Exception as exc:
