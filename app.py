@@ -2,7 +2,10 @@ from __future__ import annotations
 
 from datetime import date
 import io
+import json
+import os
 import time
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -11,6 +14,33 @@ import streamlit as st
 import yfinance as yf
 
 from scanner import scan_market
+
+# Keep the latest scan on the app server so it can be restored after a
+# Streamlit rerun or a browser reconnect (session_state alone is temporary).
+DATA_DIR = Path(__file__).resolve().parent
+RESULTS_FILE = DATA_DIR / "last_scan_results.csv"
+META_FILE = DATA_DIR / "last_scan_metadata.json"
+
+
+def save_scan_results(frame: pd.DataFrame, count: int, scanned_at: str) -> None:
+    temp_csv = RESULTS_FILE.with_suffix(".csv.tmp")
+    temp_meta = META_FILE.with_suffix(".json.tmp")
+    frame.to_csv(temp_csv, index=False)
+    temp_csv.replace(RESULTS_FILE)
+    temp_meta.write_text(json.dumps({"universe_count": int(count), "scan_time": scanned_at}), encoding="utf-8")
+    temp_meta.replace(META_FILE)
+
+
+def load_scan_results():
+    if not RESULTS_FILE.exists():
+        return pd.DataFrame(), 0, None
+    try:
+        saved = pd.read_csv(RESULTS_FILE)
+        metadata = json.loads(META_FILE.read_text(encoding="utf-8")) if META_FILE.exists() else {}
+        return saved, int(metadata.get("universe_count", 0)), metadata.get("scan_time")
+    except Exception:
+        return pd.DataFrame(), 0, None
+
 
 st.set_page_config(page_title="Long-Term Stock Finder v2", page_icon="📈", layout="wide")
 st.title("📈 Long-Term Stock Finder v2.0")
@@ -21,28 +51,88 @@ with st.sidebar:
     universe_limit = st.selectbox(
         "Scan size",
         [250, 500, 1000, 2500, 5000],
-        index=2,
+        index=0,
         help="The broad-market feed is paginated. A full scan can take a long time and may be rate-limited."
     )
-    pause = st.slider("Pause between quote requests (seconds)", 0.0, 1.0, 0.15, 0.05)
-    st.caption("Daily frequency is supported by running the scan daily or scheduling it. This dashboard does not stay running in the background on a phone.")
+    provider = st.selectbox("Fundamentals data provider", ["Finnhub", "Yahoo Finance"], index=0,
+                            help="Finnhub is the alternative to Yahoo's currently failing fundamentals endpoint.")
+    finnhub_key = st.text_input(
+        "Finnhub API key",
+        value=os.getenv("FINNHUB_API_KEY", ""),
+        type="password",
+        help="Create a free API key at finnhub.io, then paste it here. You can also add FINNHUB_API_KEY to Streamlit Secrets."
+    ) if provider == "Finnhub" else ""
+    default_pause = 2.1 if provider == "Finnhub" else 0.3
+    pause = st.slider("Pause between stock requests (seconds)", 0.0, 3.0, default_pause, 0.1)
+    st.caption("Finnhub free plans have request limits. A 250-stock scan may take several minutes. Daily scans must be started manually or scheduled; the phone dashboard does not run continuously.")
 
 if "rankings" not in st.session_state:
-    st.session_state.rankings = pd.DataFrame()
-if "universe_count" not in st.session_state:
-    st.session_state.universe_count = 0
-if "scan_time" not in st.session_state:
-    st.session_state.scan_time = None
+    saved_df, saved_count, saved_time = load_scan_results()
+    st.session_state.rankings = saved_df
+    st.session_state.universe_count = saved_count
+    st.session_state.scan_time = saved_time
 
 c1, c2 = st.columns([1, 3])
 with c1:
     if st.button("🔄 Scan US stocks", type="primary", use_container_width=True):
         with st.spinner("Discovering symbols and retrieving company fundamentals. Large scans can take a while..."):
             try:
-                df, count = scan_market(max_symbols=int(universe_limit), pause=float(pause))
+                if provider == "Finnhub" and not finnhub_key.strip():
+                    st.error("Enter your Finnhub API key in the sidebar before starting the scan.")
+                    st.stop()
+                progress = st.progress(0, text="Starting stock scan...")
+                status = st.empty()
+                live_results = st.empty()
+                diagnostics = {}
+                def update_progress(done, total, symbol, usable):
+                    fraction = done / total if total else 0
+                    progress.progress(fraction, text=f"Checked {done:,}/{total:,} symbols")
+                    status.caption(f"Latest: {symbol} · Usable companies: {usable:,}")
+                    partial_rows = diagnostics.get("partial_rows", [])
+                    if partial_rows and (done % 5 == 0 or done == total):
+                        live_df = pd.DataFrame(partial_rows)
+                        live_results.caption(f"Live results: {len(live_df):,} qualifying companies found so far")
+                        live_results.dataframe(
+                            live_df.drop(columns=["Component Scores"], errors="ignore").head(25),
+                            use_container_width=True,
+                            hide_index=True,
+                        )
+                        # Save a checkpoint during the scan too, so a dropped
+                        # browser connection does not discard all completed rows.
+                        if done % 25 == 0 or done == total:
+                            checkpoint_time = time.strftime("%Y-%m-%d %H:%M:%S")
+                            save_scan_results(live_df, done, checkpoint_time)
+                df, count = scan_market(
+                    max_symbols=int(universe_limit),
+                    pause=float(pause),
+                    progress_callback=update_progress,
+                    diagnostics=diagnostics,
+                    provider=provider,
+                    api_key=finnhub_key,
+                )
                 st.session_state.rankings = df
                 st.session_state.universe_count = count
                 st.session_state.scan_time = time.strftime("%Y-%m-%d %H:%M:%S")
+                try:
+                    save_scan_results(df, count, st.session_state.scan_time)
+                    st.success("Scan results saved on the app server.")
+                except Exception as save_exc:
+                    st.error(f"Scan completed, but saving the results failed: {save_exc}")
+                progress.empty()
+                status.empty()
+                if diagnostics.get("fatal_error"):
+                    st.error(f"Scan stopped early: {diagnostics['fatal_error']}")
+                else:
+                    st.success(f"Scan finished: {count:,} symbols discovered; {len(df):,} companies had usable fundamentals.")
+                if diagnostics.get("errors"):
+                    with st.expander("See sample data-request errors"):
+                        st.code("\n".join(diagnostics["errors"]))
+                if df.empty:
+                    st.warning("No usable stock records were returned. The scanner is collecting errors instead of silently hiding them.")
+                    if provider == "Finnhub":
+                        st.info("Check the Finnhub API key and sample errors. HTTP 429 means the provider rate limit was reached; wait before retrying and use a smaller scan.")
+                    else:
+                        st.info("Yahoo Finance is returning the HTTP 401 / Invalid Crumb error. Switch the provider to Finnhub and enter a Finnhub API key; changing scan size will not fix Yahoo's rejection.")
             except Exception as exc:
                 st.error(f"Scan failed: {exc}")
 with c2:
@@ -50,6 +140,7 @@ with c2:
 
 df = st.session_state.rankings
 if not df.empty:
+    st.caption("Saved scan results restored from the app server.")
     st.caption(f"Last scan: {st.session_state.scan_time} | Symbols discovered: {st.session_state.universe_count:,} | Companies with usable data: {len(df):,}")
     a, b, c, d = st.columns(4)
     a.metric("Stocks analyzed", f"{len(df):,}")
@@ -58,14 +149,26 @@ if not df.empty:
     d.metric("Average score", f"{df['Score'].mean():.1f}/100")
 
     st.subheader("Ranked stock candidates")
-    min_score = st.slider("Minimum score", 0, 100, 60)
+    min_score = st.slider("Minimum score", 0, 100, 0, key="minimum_score_v2")
     sector_options = ["All"] + sorted(df["Sector"].dropna().unique().tolist())
     sector = st.selectbox("Sector", sector_options)
     filtered = df[df["Score"] >= min_score].copy()
     if sector != "All":
         filtered = filtered[filtered["Sector"] == sector]
+    # Always keep the scan results visible. If the chosen filters remove every
+    # row, explain why and show the unfiltered results rather than a blank table.
+    if filtered.empty:
+        st.warning(
+            f"No stocks match the current filters (minimum score {min_score}, sector: {sector}). "
+            "Showing all scanned stocks below. Lower the score filter or choose All sectors."
+        )
+        display_df = df
+    else:
+        st.caption(f"Showing {len(filtered):,} of {len(df):,} scanned stocks.")
+        display_df = filtered
+
     st.dataframe(
-        filtered.drop(columns=["Component Scores"], errors="ignore"),
+        display_df.drop(columns=["Component Scores"], errors="ignore"),
         use_container_width=True,
         hide_index=True,
         column_config={
@@ -82,13 +185,13 @@ if not df.empty:
     )
     st.download_button(
         "Download rankings CSV",
-        filtered.to_csv(index=False).encode("utf-8"),
+        display_df.to_csv(index=False).encode("utf-8"),
         file_name="long_term_stock_rankings.csv",
         mime="text/csv"
     )
 
     st.subheader("Valuation research")
-    selected = st.selectbox("Choose a stock to inspect", filtered["Ticker"].tolist() if not filtered.empty else df["Ticker"].tolist())
+    selected = st.selectbox("Choose a stock to inspect", display_df["Ticker"].tolist())
     row = df[df["Ticker"] == selected].iloc[0]
     v1, v2, v3, v4 = st.columns(4)
     v1.metric("Screen score", f"{row['Score']:.1f}/100")
