@@ -10,19 +10,21 @@ import yfinance as yf
 
 NASDAQ_URL = "https://api.nasdaq.com/api/screener/stocks"
 HEADERS = {
-    "User-Agent": "Mozilla/5.0",
+    "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15",
     "Accept": "application/json, text/plain, */*",
     "Origin": "https://www.nasdaq.com",
     "Referer": "https://www.nasdaq.com/",
 }
 
-# A practical broad-market universe source. Nasdaq's screener endpoint may
-# paginate, change fields, or rate-limit; the app reports failures rather than
-# silently claiming it scanned every US-listed security.
+
 def get_us_universe(max_symbols: int | None = None) -> list[str]:
+    """Return common-stock symbols from Nasdaq's US stock screener."""
     symbols: list[str] = []
+    seen: set[str] = set()
     offset = 0
     page_size = 500
+    session = requests.Session()
+
     while True:
         params = {
             "tableonly": "true",
@@ -30,29 +32,50 @@ def get_us_universe(max_symbols: int | None = None) -> list[str]:
             "offset": str(offset),
             "exchange": "nasdaq|nyse|amex",
         }
-        response = requests.get(
+        response = session.get(
             NASDAQ_URL, params=params, headers=HEADERS, timeout=30
         )
         response.raise_for_status()
         payload = response.json()
-        rows = (((payload or {}).get("data") or {}).get("table") or {}).get("rows") or []
+
+        data = payload.get("data") or {}
+        table = data.get("table") or {}
+        rows = table.get("rows") or []
+
         if not rows:
+            # Do not silently report a successful scan of zero securities.
+            if offset == 0:
+                message = payload.get("message") or payload.get("status") or "No stock rows returned"
+                raise RuntimeError(f"Nasdaq returned no stock symbols. Response: {message}")
             break
+
         for row in rows:
-            symbol = (row.get("symbol") or "").strip().upper()
-            # Exclude warrants, units, rights and symbols that are not ordinary
-            # common-stock tickers. ETFs are excluded from the stock universe.
-            name = (row.get("name") or "").lower()
-            if not symbol or any(x in name for x in ["warrant", "right", "unit", " etf", " fund"]):
+            symbol = str(row.get("symbol") or "").strip().upper()
+            name = str(row.get("name") or "").lower()
+            if not symbol:
                 continue
-            if symbol not in symbols:
+
+            # Remove common non-operating-security listings and ETFs/funds.
+            excluded_terms = ("warrant", "right", "unit", " etf", " fund", "depositary")
+            if any(term in name for term in excluded_terms):
+                continue
+            if any(char in symbol for char in (" ", "/", "^")):
+                continue
+
+            if symbol not in seen:
+                seen.add(symbol)
                 symbols.append(symbol)
-                if max_symbols and len(symbols) >= max_symbols:
+                if max_symbols is not None and max_symbols > 0 and len(symbols) >= max_symbols:
                     return symbols
+
         if len(rows) < page_size:
             break
+
         offset += page_size
-        time.sleep(0.25)
+        time.sleep(0.35)
+
+    if not symbols:
+        raise RuntimeError("The stock-universe request completed, but no usable ticker symbols were found.")
     return symbols
 
 
@@ -67,12 +90,39 @@ def _num(info: dict[str, Any], key: str) -> float | None:
     return None
 
 
-def _points(value: float | None, bands: list[tuple[float, int]], missing=None) -> int:
+def _growth_points(value: float | None, bands: list[tuple[float, int]]) -> int:
     if value is None:
         return 0
     for threshold, points in bands:
         if value >= threshold:
             return points
+    return 0
+
+
+def _lower_is_better_points(value: float | None, bands: list[tuple[float, int]]) -> int:
+    """Score metrics where a smaller positive value is better."""
+    if value is None or value < 0:
+        return 0
+    for ceiling, points in bands:
+        if value <= ceiling:
+            return points
+    return 0
+
+
+def _debt_points(debt_equity: float | None) -> int:
+    """Yahoo's debtToEquity is generally expressed as a percentage."""
+    if debt_equity is None:
+        return 0
+    if debt_equity <= 0:
+        return 8
+    if debt_equity <= 30:
+        return 8
+    if debt_equity <= 50:
+        return 6
+    if debt_equity <= 100:
+        return 4
+    if debt_equity <= 150:
+        return 2
     return 0
 
 
@@ -82,7 +132,6 @@ def analyze_stock(symbol: str) -> dict[str, Any] | None:
         if not info or info.get("quoteType") not in (None, "EQUITY"):
             return None
 
-        # Growth and quality: each component has a defined maximum.
         revenue_growth = _num(info, "revenueGrowth")
         earnings_growth = _num(info, "earningsGrowth")
         roe = _num(info, "returnOnEquity")
@@ -96,33 +145,35 @@ def analyze_stock(symbol: str) -> dict[str, Any] | None:
         market_cap = _num(info, "marketCap")
 
         parts = {
-            "Revenue growth": _points(revenue_growth, [(0.20, 12), (0.12, 10), (0.05, 7), (0, 3)]),
-            "Earnings growth": _points(earnings_growth, [(0.20, 12), (0.12, 10), (0.05, 7), (0, 3)]),
-            "Return on equity": _points(roe, [(0.20, 8), (0.15, 7), (0.10, 5), (0.05, 2)]),
-            "Operating margin": _points(op_margin, [(0.20, 8), (0.15, 7), (0.10, 5), (0.05, 2)]),
-            "Debt discipline": _points(
-                None if debt_equity is None else -debt_equity,
-                [(-30, 8), (-50, 6), (-100, 4), (-150, 2)]
+            "Revenue growth": _growth_points(
+                revenue_growth, [(0.20, 12), (0.12, 10), (0.05, 7), (0, 3)]
             ),
+            "Earnings growth": _growth_points(
+                earnings_growth, [(0.20, 12), (0.12, 10), (0.05, 7), (0, 3)]
+            ),
+            "Return on equity": _growth_points(
+                roe, [(0.20, 8), (0.15, 7), (0.10, 5), (0.05, 2)]
+            ),
+            "Operating margin": _growth_points(
+                op_margin, [(0.20, 8), (0.15, 7), (0.10, 5), (0.05, 2)]
+            ),
+            "Debt discipline": _debt_points(debt_equity),
             "Free cash flow": 8 if fcf is not None and fcf > 0 else (2 if fcf == 0 else 0),
-            "Forward P/E": _points(
-                None if forward_pe is None or forward_pe <= 0 else -forward_pe,
-                [(-15, 7), (-22, 5), (-30, 3), (-40, 1)]
+            "Forward P/E": _lower_is_better_points(
+                forward_pe, [(15, 7), (22, 5), (30, 3), (40, 1)]
             ),
-            "PEG": _points(
-                None if peg is None or peg <= 0 else -peg,
-                [(-1.0, 7), (-1.5, 5), (-2.0, 3), (-3.0, 1)]
+            "PEG": _lower_is_better_points(
+                peg, [(1.0, 7), (1.5, 5), (2.0, 3), (3.0, 1)]
             ),
-            "Market cap": 5 if market_cap and market_cap >= 10e9 else (
-                3 if market_cap and market_cap >= 2e9 else (
-                    1 if market_cap and market_cap >= 300e6 else 0
+            "Market cap": 5 if market_cap is not None and market_cap >= 10e9 else (
+                3 if market_cap is not None and market_cap >= 2e9 else (
+                    1 if market_cap is not None and market_cap >= 300e6 else 0
                 )
             ),
             "Dividend quality": 0,
         }
 
-        # Dividend points reward sustainable yield but do not punish companies
-        # that reinvest all earnings. The dividend category is 10 points max.
+        # Reward sustainable dividends, while allowing growth companies to reinvest.
         if dividend_yield is not None and dividend_yield > 0:
             if payout is not None and 0 <= payout <= 0.75:
                 parts["Dividend quality"] = 10 if dividend_yield <= 0.06 else 7
@@ -131,17 +182,17 @@ def analyze_stock(symbol: str) -> dict[str, Any] | None:
             else:
                 parts["Dividend quality"] = 2
         else:
-            parts["Dividend quality"] = 5  # growth companies may retain earnings
+            parts["Dividend quality"] = 5
 
-        # Available score is out of 85? Weights above total 85; scale to 100.
+        # The component maximums total 85; normalize the result to 100.
         raw_score = sum(parts.values())
         score = round(raw_score / 85 * 100, 1)
 
-        fields = [
+        coverage_fields = [
             revenue_growth, earnings_growth, roe, op_margin, debt_equity,
             fcf, forward_pe, peg, market_cap
         ]
-        coverage = sum(v is not None for v in fields)
+        coverage = sum(value is not None for value in coverage_fields)
         if coverage < 5:
             return None
 
@@ -166,19 +217,36 @@ def analyze_stock(symbol: str) -> dict[str, Any] | None:
             "Component Scores": str(parts),
         }
     except Exception:
+        # Individual Yahoo Finance failures should not stop the full scan.
         return None
 
 
-def scan_market(max_symbols: int | None = None, pause: float = 0.15) -> tuple[pd.DataFrame, int]:
+def scan_market(
+    max_symbols: int | None = None, pause: float = 0.35
+) -> tuple[pd.DataFrame, int]:
+    """Scan the selected universe; returns (ranked_results, symbols_attempted)."""
     symbols = get_us_universe(max_symbols=max_symbols)
-    rows = []
-    for i, symbol in enumerate(symbols, start=1):
+    rows: list[dict[str, Any]] = []
+    failed_or_unavailable = 0
+
+    for symbol in symbols:
         result = analyze_stock(symbol)
-        if result:
+        if result is not None:
             rows.append(result)
+        else:
+            failed_or_unavailable += 1
         if pause:
             time.sleep(pause)
+
     df = pd.DataFrame(rows)
     if not df.empty:
-        df = df.sort_values(["Score", "Coverage"], ascending=False).reset_index(drop=True)
+        df = df.sort_values(
+            ["Score", "Coverage"], ascending=False
+        ).reset_index(drop=True)
+
+    # Optional diagnostics for the app or developer without changing the
+    # original two-value return format used by app.py.
+    df.attrs["symbols_attempted"] = len(symbols)
+    df.attrs["results_returned"] = len(rows)
+    df.attrs["failed_or_unavailable"] = failed_or_unavailable
     return df, len(symbols)
