@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import date
 import io
+import os
 import time
 
 import numpy as np
@@ -24,8 +25,17 @@ with st.sidebar:
         index=0,
         help="The broad-market feed is paginated. A full scan can take a long time and may be rate-limited."
     )
-    pause = st.slider("Pause between quote requests (seconds)", 0.0, 1.0, 0.15, 0.05)
-    st.caption("Daily frequency is supported by running the scan daily or scheduling it. This dashboard does not stay running in the background on a phone.")
+    provider = st.selectbox("Fundamentals data provider", ["Finnhub", "Yahoo Finance"], index=0,
+                            help="Finnhub is the alternative to Yahoo's currently failing fundamentals endpoint.")
+    finnhub_key = st.text_input(
+        "Finnhub API key",
+        value=os.getenv("FINNHUB_API_KEY", ""),
+        type="password",
+        help="Create a free API key at finnhub.io, then paste it here. You can also add FINNHUB_API_KEY to Streamlit Secrets."
+    ) if provider == "Finnhub" else ""
+    default_pause = 2.1 if provider == "Finnhub" else 0.3
+    pause = st.slider("Pause between stock requests (seconds)", 0.0, 3.0, default_pause, 0.1)
+    st.caption("Finnhub free plans have request limits. A 250-stock scan may take several minutes. Daily scans must be started manually or scheduled; the phone dashboard does not run continuously.")
 
 if "rankings" not in st.session_state:
     st.session_state.rankings = pd.DataFrame()
@@ -51,6 +61,8 @@ with c1:
                     pause=float(pause),
                     progress_callback=update_progress,
                     diagnostics=diagnostics,
+                    provider=provider,
+                    api_key=finnhub_key,
                 )
                 st.session_state.rankings = df
                 st.session_state.universe_count = count
@@ -63,7 +75,10 @@ with c1:
                         st.code("\n".join(diagnostics["errors"]))
                 if df.empty:
                     st.warning("No usable stock records were returned. The scanner is collecting errors instead of silently hiding them.")
-                    st.info("If the sample errors show Yahoo Finance HTTP 401 / Invalid Crumb, Yahoo is refusing the fundamentals requests. This is a data-provider issue; changing scan size will not fix it.")
+                    if provider == "Finnhub":
+                        st.info("Check the Finnhub API key and the sample errors. HTTP 429 means the provider rate limit was reached; increase the pause and retry later.")
+                    else:
+                        st.info("Yahoo Finance is returning the HTTP 401 / Invalid Crumb error. Switch the provider to Finnhub and enter a Finnhub API key; changing scan size will not fix Yahoo's rejection.")
             except Exception as exc:
                 st.error(f"Scan failed: {exc}")
 with c2:
