@@ -21,7 +21,7 @@ with st.sidebar:
     universe_limit = st.selectbox(
         "Scan size",
         [250, 500, 1000, 2500, 5000],
-        index=2,
+        index=0,
         help="The broad-market feed is paginated. A full scan can take a long time and may be rate-limited."
     )
     pause = st.slider("Pause between quote requests (seconds)", 0.0, 1.0, 0.15, 0.05)
@@ -39,10 +39,31 @@ with c1:
     if st.button("🔄 Scan US stocks", type="primary", use_container_width=True):
         with st.spinner("Discovering symbols and retrieving company fundamentals. Large scans can take a while..."):
             try:
-                df, count = scan_market(max_symbols=int(universe_limit), pause=float(pause))
+                progress = st.progress(0, text="Starting stock scan...")
+                status = st.empty()
+                diagnostics = {}
+                def update_progress(done, total, symbol, usable):
+                    fraction = done / total if total else 0
+                    progress.progress(fraction, text=f"Checked {done:,}/{total:,} symbols")
+                    status.caption(f"Latest: {symbol} · Usable companies: {usable:,}")
+                df, count = scan_market(
+                    max_symbols=int(universe_limit),
+                    pause=float(pause),
+                    progress_callback=update_progress,
+                    diagnostics=diagnostics,
+                )
                 st.session_state.rankings = df
                 st.session_state.universe_count = count
                 st.session_state.scan_time = time.strftime("%Y-%m-%d %H:%M:%S")
+                progress.empty()
+                status.empty()
+                st.success(f"Scan finished: {count:,} symbols discovered; {len(df):,} companies had usable fundamentals.")
+                if diagnostics.get("errors"):
+                    with st.expander("See sample data-request errors"):
+                        st.code("\n".join(diagnostics["errors"]))
+                if df.empty:
+                    st.warning("No usable stock records were returned. The scanner is collecting errors instead of silently hiding them.")
+                    st.info("If the sample errors show Yahoo Finance HTTP 401 / Invalid Crumb, Yahoo is refusing the fundamentals requests. This is a data-provider issue; changing scan size will not fix it.")
             except Exception as exc:
                 st.error(f"Scan failed: {exc}")
 with c2:
