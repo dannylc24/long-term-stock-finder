@@ -1,0 +1,168 @@
+from __future__ import annotations
+
+from datetime import date
+import io
+import time
+
+import numpy as np
+import pandas as pd
+import plotly.express as px
+import streamlit as st
+import yfinance as yf
+
+from scanner import scan_market
+
+st.set_page_config(page_title="Long-Term Stock Finder v2", page_icon="📈", layout="wide")
+st.title("📈 Long-Term Stock Finder v2.0")
+st.caption("Growth + dividend research | High-risk tolerance | 20-year horizon | US-listed stocks")
+
+with st.sidebar:
+    st.header("Scanner settings")
+    universe_limit = st.selectbox(
+        "Scan size",
+        [250, 500, 1000, 2500, 5000],
+        index=2,
+        help="The broad-market feed is paginated. A full scan can take a long time and may be rate-limited."
+    )
+    pause = st.slider("Pause between quote requests (seconds)", 0.0, 1.0, 0.15, 0.05)
+    st.caption("Daily frequency is supported by running the scan daily or scheduling it. This dashboard does not stay running in the background on a phone.")
+
+if "rankings" not in st.session_state:
+    st.session_state.rankings = pd.DataFrame()
+if "universe_count" not in st.session_state:
+    st.session_state.universe_count = 0
+if "scan_time" not in st.session_state:
+    st.session_state.scan_time = None
+
+c1, c2 = st.columns([1, 3])
+with c1:
+    if st.button("🔄 Scan US stocks", type="primary", use_container_width=True):
+        with st.spinner("Discovering symbols and retrieving company fundamentals. Large scans can take a while..."):
+            try:
+                df, count = scan_market(max_symbols=int(universe_limit), pause=float(pause))
+                st.session_state.rankings = df
+                st.session_state.universe_count = count
+                st.session_state.scan_time = time.strftime("%Y-%m-%d %H:%M:%S")
+            except Exception as exc:
+                st.error(f"Scan failed: {exc}")
+with c2:
+    st.info("Scores are screening signals, not personalized investment advice or automatic buy recommendations.")
+
+df = st.session_state.rankings
+if not df.empty:
+    st.caption(f"Last scan: {st.session_state.scan_time} | Symbols discovered: {st.session_state.universe_count:,} | Companies with usable data: {len(df):,}")
+    a, b, c, d = st.columns(4)
+    a.metric("Stocks analyzed", f"{len(df):,}")
+    b.metric("Excellent candidates", int((df["Score"] >= 85).sum()))
+    c.metric("Strong candidates", int(((df["Score"] >= 75) & (df["Score"] < 85)).sum()))
+    d.metric("Average score", f"{df['Score'].mean():.1f}/100")
+
+    st.subheader("Ranked stock candidates")
+    min_score = st.slider("Minimum score", 0, 100, 60)
+    sector_options = ["All"] + sorted(df["Sector"].dropna().unique().tolist())
+    sector = st.selectbox("Sector", sector_options)
+    filtered = df[df["Score"] >= min_score].copy()
+    if sector != "All":
+        filtered = filtered[filtered["Sector"] == sector]
+    st.dataframe(
+        filtered.drop(columns=["Component Scores"], errors="ignore"),
+        use_container_width=True,
+        hide_index=True,
+        column_config={
+            "Score": st.column_config.ProgressColumn("Score", min_value=0, max_value=100, format="%.1f"),
+            "Revenue Growth": st.column_config.NumberColumn(format="%.1%"),
+            "Earnings Growth": st.column_config.NumberColumn(format="%.1%"),
+            "ROE": st.column_config.NumberColumn(format="%.1%"),
+            "Operating Margin": st.column_config.NumberColumn(format="%.1%"),
+            "Dividend Yield": st.column_config.NumberColumn(format="%.2%"),
+            "Payout Ratio": st.column_config.NumberColumn(format="%.1%"),
+            "Market Cap": st.column_config.NumberColumn(format="$%.0f"),
+            "Free Cash Flow": st.column_config.NumberColumn(format="$%.0f"),
+        }
+    )
+    st.download_button(
+        "Download rankings CSV",
+        filtered.to_csv(index=False).encode("utf-8"),
+        file_name="long_term_stock_rankings.csv",
+        mime="text/csv"
+    )
+
+    st.subheader("Valuation research")
+    selected = st.selectbox("Choose a stock to inspect", filtered["Ticker"].tolist() if not filtered.empty else df["Ticker"].tolist())
+    row = df[df["Ticker"] == selected].iloc[0]
+    v1, v2, v3, v4 = st.columns(4)
+    v1.metric("Screen score", f"{row['Score']:.1f}/100")
+    v2.metric("Forward P/E", "N/A" if pd.isna(row["Forward P/E"]) else f"{row['Forward P/E']:.1f}x")
+    v3.metric("PEG", "N/A" if pd.isna(row["PEG"]) else f"{row['PEG']:.2f}")
+    v4.metric("Dividend yield", "N/A" if pd.isna(row["Dividend Yield"]) else f"{row['Dividend Yield']:.2%}")
+    st.write(f"**{row['Company']}** · {row['Sector']} · {row['Industry']}")
+    st.caption("A low P/E or PEG is not automatically cheap: compare peers, growth durability, accounting quality, and normalized earnings. Negative or missing earnings can make multiples misleading.")
+
+    st.subheader("Historical strategy-proxy backtest")
+    st.warning("This is a price-history proxy using the selected current-day candidates, not a point-in-time backtest of historical fundamentals. It has survivorship and selection bias and should not be interpreted as proof of future returns.")
+    default_tickers = df.head(20)["Ticker"].tolist()
+    tickers_text = st.text_input("Tickers to backtest (comma-separated)", ",".join(default_tickers))
+    years = st.selectbox("Lookback period", [5, 10, 20], index=2)
+    if st.button("Run proxy backtest"):
+        tickers = list(dict.fromkeys([x.strip().upper() for x in tickers_text.split(",") if x.strip()]))[:50]
+        if len(tickers) < 2:
+            st.error("Enter at least two valid tickers.")
+        else:
+            with st.spinner("Downloading adjusted historical prices..."):
+                end = pd.Timestamp.today().normalize()
+                start = end - pd.DateOffset(years=int(years))
+                prices = yf.download(tickers, start=start, end=end, auto_adjust=True, progress=False)["Close"]
+                if isinstance(prices, pd.Series):
+                    prices = prices.to_frame()
+                prices = prices.dropna(axis=1, how="all").ffill().dropna()
+            if prices.shape[1] < 2 or len(prices) < 260:
+                st.error("Not enough overlapping history for a useful backtest.")
+            else:
+                # Monthly rebalance. At each month-end, rank on trailing
+                # 12-month momentum ending at the prior month-end; hold top 5.
+                monthly = prices.resample("ME").last().dropna(how="all")
+                monthly_returns = monthly.pct_change()
+                momentum = monthly.pct_change(12).shift(1)
+                weights = pd.DataFrame(0.0, index=monthly.index, columns=monthly.columns)
+                for idx in range(13, len(monthly)):
+                    ranks = momentum.iloc[idx].dropna().sort_values(ascending=False)
+                    chosen = ranks.head(5).index
+                    if len(chosen):
+                        weights.loc[monthly.index[idx], chosen] = 1.0 / len(chosen)
+                # weights set at month-end apply to next month's return
+                strategy_returns = (weights.shift(1) * monthly_returns).sum(axis=1).dropna()
+                benchmark_ticker = "SPY"
+                benchmark = yf.download(benchmark_ticker, start=start, end=end, auto_adjust=True, progress=False)["Close"]
+                if isinstance(benchmark, pd.DataFrame):
+                    benchmark = benchmark.iloc[:, 0]
+                benchmark_monthly = benchmark.resample("ME").last().pct_change().reindex(strategy_returns.index).fillna(0)
+                if len(strategy_returns) > 0:
+                    strat_curve = (1 + strategy_returns).cumprod()
+                    bench_curve = (1 + benchmark_monthly).cumprod()
+                    years_actual = len(strategy_returns) / 12
+                    cagr = strat_curve.iloc[-1] ** (1 / years_actual) - 1 if years_actual > 0 else np.nan
+                    vol = strategy_returns.std() * np.sqrt(12)
+                    sharpe = (strategy_returns.mean() / strategy_returns.std() * np.sqrt(12)) if strategy_returns.std() else np.nan
+                    drawdown = (strat_curve / strat_curve.cummax() - 1).min()
+                    total_return = strat_curve.iloc[-1] - 1
+                    bench_return = bench_curve.iloc[-1] - 1
+                    m1, m2, m3, m4 = st.columns(4)
+                    m1.metric("Proxy total return", f"{total_return:.1%}")
+                    m2.metric("Annualized return", f"{cagr:.1%}")
+                    m3.metric("Annualized volatility", f"{vol:.1%}")
+                    m4.metric("Max drawdown", f"{drawdown:.1%}")
+                    curve = pd.DataFrame({"Momentum proxy": strat_curve, "SPY benchmark": bench_curve})
+                    st.plotly_chart(px.line(curve, title="Growth of $1 (adjusted-price proxy)"), use_container_width=True)
+                    st.write(f"**Sharpe ratio (risk-free rate assumed 0):** {sharpe:.2f} · **SPY total return over matching dates:** {bench_return:.1%}")
+                    st.caption("Backtest excludes taxes, slippage, commissions, and delisting returns. Dividend-adjusted prices are used where supplied by Yahoo Finance. Results depend heavily on the selected tickers and date range.")
+else:
+    st.info("Run a scan to populate rankings, valuation research, downloads, and the backtest.")
+    st.markdown("""
+    **Score interpretation**
+    - 85–100: excellent research candidate
+    - 75–84: strong research candidate
+    - 60–74: watchlist
+    - Below 60: lower priority
+
+    A missing data field receives no points; coverage is displayed so incomplete records are visible.
+    """)

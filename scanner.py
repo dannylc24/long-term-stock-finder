@@ -1,0 +1,184 @@
+from __future__ import annotations
+
+import math
+import time
+from typing import Any
+
+import pandas as pd
+import requests
+import yfinance as yf
+
+NASDAQ_URL = "https://api.nasdaq.com/api/screener/stocks"
+HEADERS = {
+    "User-Agent": "Mozilla/5.0",
+    "Accept": "application/json, text/plain, */*",
+    "Origin": "https://www.nasdaq.com",
+    "Referer": "https://www.nasdaq.com/",
+}
+
+# A practical broad-market universe source. Nasdaq's screener endpoint may
+# paginate, change fields, or rate-limit; the app reports failures rather than
+# silently claiming it scanned every US-listed security.
+def get_us_universe(max_symbols: int | None = None) -> list[str]:
+    symbols: list[str] = []
+    offset = 0
+    page_size = 500
+    while True:
+        params = {
+            "tableonly": "true",
+            "limit": str(page_size),
+            "offset": str(offset),
+            "exchange": "nasdaq|nyse|amex",
+        }
+        response = requests.get(
+            NASDAQ_URL, params=params, headers=HEADERS, timeout=30
+        )
+        response.raise_for_status()
+        payload = response.json()
+        rows = (((payload or {}).get("data") or {}).get("table") or {}).get("rows") or []
+        if not rows:
+            break
+        for row in rows:
+            symbol = (row.get("symbol") or "").strip().upper()
+            # Exclude warrants, units, rights and symbols that are not ordinary
+            # common-stock tickers. ETFs are excluded from the stock universe.
+            name = (row.get("name") or "").lower()
+            if not symbol or any(x in name for x in ["warrant", "right", "unit", " etf", " fund"]):
+                continue
+            if symbol not in symbols:
+                symbols.append(symbol)
+                if max_symbols and len(symbols) >= max_symbols:
+                    return symbols
+        if len(rows) < page_size:
+            break
+        offset += page_size
+        time.sleep(0.25)
+    return symbols
+
+
+def _num(info: dict[str, Any], key: str) -> float | None:
+    value = info.get(key)
+    try:
+        value = float(value)
+        if math.isfinite(value):
+            return value
+    except (TypeError, ValueError):
+        pass
+    return None
+
+
+def _points(value: float | None, bands: list[tuple[float, int]], missing=None) -> int:
+    if value is None:
+        return 0
+    for threshold, points in bands:
+        if value >= threshold:
+            return points
+    return 0
+
+
+def analyze_stock(symbol: str) -> dict[str, Any] | None:
+    try:
+        info = yf.Ticker(symbol).get_info()
+        if not info or info.get("quoteType") not in (None, "EQUITY"):
+            return None
+
+        # Growth and quality: each component has a defined maximum.
+        revenue_growth = _num(info, "revenueGrowth")
+        earnings_growth = _num(info, "earningsGrowth")
+        roe = _num(info, "returnOnEquity")
+        op_margin = _num(info, "operatingMargins")
+        debt_equity = _num(info, "debtToEquity")
+        fcf = _num(info, "freeCashflow")
+        forward_pe = _num(info, "forwardPE")
+        peg = _num(info, "pegRatio")
+        dividend_yield = _num(info, "dividendYield")
+        payout = _num(info, "payoutRatio")
+        market_cap = _num(info, "marketCap")
+
+        parts = {
+            "Revenue growth": _points(revenue_growth, [(0.20, 12), (0.12, 10), (0.05, 7), (0, 3)]),
+            "Earnings growth": _points(earnings_growth, [(0.20, 12), (0.12, 10), (0.05, 7), (0, 3)]),
+            "Return on equity": _points(roe, [(0.20, 8), (0.15, 7), (0.10, 5), (0.05, 2)]),
+            "Operating margin": _points(op_margin, [(0.20, 8), (0.15, 7), (0.10, 5), (0.05, 2)]),
+            "Debt discipline": _points(
+                None if debt_equity is None else -debt_equity,
+                [(-30, 8), (-50, 6), (-100, 4), (-150, 2)]
+            ),
+            "Free cash flow": 8 if fcf is not None and fcf > 0 else (2 if fcf == 0 else 0),
+            "Forward P/E": _points(
+                None if forward_pe is None or forward_pe <= 0 else -forward_pe,
+                [(-15, 7), (-22, 5), (-30, 3), (-40, 1)]
+            ),
+            "PEG": _points(
+                None if peg is None or peg <= 0 else -peg,
+                [(-1.0, 7), (-1.5, 5), (-2.0, 3), (-3.0, 1)]
+            ),
+            "Market cap": 5 if market_cap and market_cap >= 10e9 else (
+                3 if market_cap and market_cap >= 2e9 else (
+                    1 if market_cap and market_cap >= 300e6 else 0
+                )
+            ),
+            "Dividend quality": 0,
+        }
+
+        # Dividend points reward sustainable yield but do not punish companies
+        # that reinvest all earnings. The dividend category is 10 points max.
+        if dividend_yield is not None and dividend_yield > 0:
+            if payout is not None and 0 <= payout <= 0.75:
+                parts["Dividend quality"] = 10 if dividend_yield <= 0.06 else 7
+            elif payout is not None and payout <= 1.0:
+                parts["Dividend quality"] = 5
+            else:
+                parts["Dividend quality"] = 2
+        else:
+            parts["Dividend quality"] = 5  # growth companies may retain earnings
+
+        # Available score is out of 85? Weights above total 85; scale to 100.
+        raw_score = sum(parts.values())
+        score = round(raw_score / 85 * 100, 1)
+
+        fields = [
+            revenue_growth, earnings_growth, roe, op_margin, debt_equity,
+            fcf, forward_pe, peg, market_cap
+        ]
+        coverage = sum(v is not None for v in fields)
+        if coverage < 5:
+            return None
+
+        return {
+            "Ticker": symbol,
+            "Company": info.get("shortName") or info.get("longName") or symbol,
+            "Sector": info.get("sector") or "Unknown",
+            "Industry": info.get("industry") or "Unknown",
+            "Score": score,
+            "Coverage": coverage,
+            "Revenue Growth": revenue_growth,
+            "Earnings Growth": earnings_growth,
+            "ROE": roe,
+            "Operating Margin": op_margin,
+            "Debt/Equity": debt_equity,
+            "Free Cash Flow": fcf,
+            "Forward P/E": forward_pe,
+            "PEG": peg,
+            "Dividend Yield": dividend_yield,
+            "Payout Ratio": payout,
+            "Market Cap": market_cap,
+            "Component Scores": str(parts),
+        }
+    except Exception:
+        return None
+
+
+def scan_market(max_symbols: int | None = None, pause: float = 0.15) -> tuple[pd.DataFrame, int]:
+    symbols = get_us_universe(max_symbols=max_symbols)
+    rows = []
+    for i, symbol in enumerate(symbols, start=1):
+        result = analyze_stock(symbol)
+        if result:
+            rows.append(result)
+        if pause:
+            time.sleep(pause)
+    df = pd.DataFrame(rows)
+    if not df.empty:
+        df = df.sort_values(["Score", "Coverage"], ascending=False).reset_index(drop=True)
+    return df, len(symbols)
