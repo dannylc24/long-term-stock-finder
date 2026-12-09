@@ -270,6 +270,9 @@ def analyze_stock(symbol: str, diagnostics=None, provider: str = "Yahoo Finance"
             message = f"{symbol}: {type(exc).__name__}: {exc}"
             if len(errors) < 8 and message not in errors:
                 errors.append(message)
+            error_text = str(exc)
+            if "HTTP 401" in error_text or "HTTP 429" in error_text:
+                diagnostics["fatal_error"] = error_text
         return None
 
 
@@ -285,8 +288,14 @@ def scan_market(max_symbols: int | None = None, pause: float = 0.15,
         result = analyze_stock(symbol, diagnostics, provider, api_key, session)
         if result:
             rows.append(result)
+        # Keep a lightweight snapshot so the Streamlit dashboard can show
+        # qualifying companies before the full universe scan has completed.
+        if diagnostics is not None and (i % 5 == 0 or i == len(symbols) or result):
+            diagnostics["partial_rows"] = rows.copy()
         if progress_callback is not None:
             progress_callback(i, len(symbols), symbol, len(rows))
+        if diagnostics is not None and diagnostics.get("fatal_error"):
+            break
         if pause:
             time.sleep(max(0.0, float(pause)))
     df = pd.DataFrame(rows)
