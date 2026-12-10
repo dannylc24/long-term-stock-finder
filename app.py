@@ -29,7 +29,12 @@ def get_supabase_config():
     """Read Supabase credentials from Streamlit Secrets or environment variables."""
     try:
         url = st.secrets.get("SUPABASE_URL", os.getenv("SUPABASE_URL", ""))
-        key = st.secrets.get("SUPABASE_KEY", os.getenv("SUPABASE_KEY", ""))
+        key = (
+            st.secrets.get("SUPABASE_PUBLISHABLE_KEY", "")
+            or st.secrets.get("SUPABASE_KEY", "")
+            or os.getenv("SUPABASE_PUBLISHABLE_KEY", "")
+            or os.getenv("SUPABASE_KEY", "")
+        )
     except Exception:
         url = os.getenv("SUPABASE_URL", "")
         key = os.getenv("SUPABASE_KEY", "")
@@ -51,7 +56,7 @@ def save_supabase_results(frame: pd.DataFrame, count: int, scanned_at: str) -> s
     """Append one complete scan to Supabase; each scan gets its own scan_id."""
     url, key = get_supabase_config()
     if not url or not key:
-        raise RuntimeError("Supabase credentials are not configured. Add SUPABASE_URL and SUPABASE_KEY to Streamlit Secrets.")
+        raise RuntimeError("Supabase credentials are not configured. Add SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY to Streamlit Secrets (or SUPABASE_KEY).")
     if "Ticker" not in frame.columns:
         raise ValueError("The scan results do not contain a Ticker column.")
 
