@@ -1,16 +1,18 @@
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime, timezone
 import io
 import json
 import os
 import time
+import uuid
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import plotly.express as px
 import streamlit as st
+import requests
 import yfinance as yf
 
 from scanner import scan_market
@@ -20,6 +22,130 @@ from scanner import scan_market
 DATA_DIR = Path(__file__).resolve().parent
 RESULTS_FILE = DATA_DIR / "last_scan_results.csv"
 META_FILE = DATA_DIR / "last_scan_metadata.json"
+SUPABASE_TABLE = "stock_results"
+
+
+def get_supabase_config():
+    """Read Supabase credentials from Streamlit Secrets or environment variables."""
+    try:
+        url = st.secrets.get("SUPABASE_URL", os.getenv("SUPABASE_URL", ""))
+        key = st.secrets.get("SUPABASE_KEY", os.getenv("SUPABASE_KEY", ""))
+    except Exception:
+        url = os.getenv("SUPABASE_URL", "")
+        key = os.getenv("SUPABASE_KEY", "")
+    return str(url).rstrip("/"), str(key)
+
+
+def supabase_headers(key: str, prefer: str | None = None) -> dict:
+    headers = {
+        "apikey": key,
+        "Authorization": f"Bearer {key}",
+        "Content-Type": "application/json",
+    }
+    if prefer:
+        headers["Prefer"] = prefer
+    return headers
+
+
+def save_supabase_results(frame: pd.DataFrame, count: int, scanned_at: str) -> str:
+    """Append one complete scan to Supabase; each scan gets its own scan_id."""
+    url, key = get_supabase_config()
+    if not url or not key:
+        raise RuntimeError("Supabase credentials are not configured. Add SUPABASE_URL and SUPABASE_KEY to Streamlit Secrets.")
+    if "Ticker" not in frame.columns:
+        raise ValueError("The scan results do not contain a Ticker column.")
+
+    scan_id = str(uuid.uuid4())
+    saved_at = datetime.now(timezone.utc).isoformat()
+    records = []
+    for _, row in frame.iterrows():
+        ticker = str(row.get("Ticker", "")).strip().upper()
+        if not ticker:
+            continue
+        result = json.loads(pd.Series(row.to_dict()).to_json())
+        records.append({
+            "Ticker": ticker,
+            "Result": result,
+            "scan_id": scan_id,
+            "scanned_at": saved_at,
+        })
+
+    if not records:
+        raise ValueError("There are no ticker rows to save to Supabase.")
+
+    endpoint = f"{url}/rest/v1/{SUPABASE_TABLE}"
+    headers = supabase_headers(key, "return=minimal")
+    try:
+        for start in range(0, len(records), 500):
+            response = requests.post(
+                endpoint,
+                headers=headers,
+                json=records[start:start + 500],
+                timeout=45,
+            )
+            if not response.ok:
+                raise RuntimeError(f"Supabase returned HTTP {response.status_code}: {response.text[:700]}")
+    except Exception:
+        # Remove an incomplete scan so it cannot be mistaken for a complete one.
+        try:
+            requests.delete(
+                endpoint,
+                headers=supabase_headers(key, "return=minimal"),
+                params={"scan_id": f"eq.{scan_id}"},
+                timeout=30,
+            )
+        except Exception:
+            pass
+        raise
+    return scan_id
+
+
+def load_supabase_results():
+    """Restore all rows belonging to the newest saved scan, if configured."""
+    url, key = get_supabase_config()
+    if not url or not key:
+        return None
+    endpoint = f"{url}/rest/v1/{SUPABASE_TABLE}"
+    headers = supabase_headers(key)
+    latest = requests.get(
+        endpoint, headers=headers,
+        params={"select": "scan_id,scanned_at", "order": "scanned_at.desc", "limit": "1"},
+        timeout=30,
+    )
+    if not latest.ok:
+        raise RuntimeError(f"Supabase read failed (HTTP {latest.status_code}): {latest.text[:500]}")
+    latest_rows = latest.json()
+    if not latest_rows:
+        return None
+    scan_id = latest_rows[0].get("scan_id")
+    if not scan_id:
+        return None
+    response = requests.get(
+        endpoint, headers=headers,
+        params={
+            "select": "Ticker,Result,scan_id,scanned_at",
+            "scan_id": f"eq.{scan_id}",
+            "order": "Ticker.asc",
+            "limit": "10000",
+        },
+        timeout=45,
+    )
+    if not response.ok:
+        raise RuntimeError(f"Supabase results read failed (HTTP {response.status_code}): {response.text[:500]}")
+    rows = response.json()
+    if not rows:
+        return None
+    restored = []
+    for item in rows:
+        result = item.get("Result") or {}
+        if isinstance(result, dict):
+            result.setdefault("Ticker", item.get("Ticker", ""))
+            restored.append(result)
+    if not restored:
+        return None
+    frame = pd.DataFrame(restored)
+    timestamp = rows[0].get("scanned_at") or ""
+    return frame, len(frame), timestamp
 
 
 def save_scan_results(frame: pd.DataFrame, count: int, scanned_at: str) -> None:
@@ -32,6 +158,13 @@ def save_scan_results(frame: pd.DataFrame, count: int, scanned_at: str) -> None:
 
 
 def load_scan_results():
+    # Supabase is the durable source of truth; keep the local CSV as a fallback.
+    try:
+        remote = load_supabase_results()
+        if remote is not None:
+            return remote
+    except Exception as exc:
+        st.warning(f"Could not restore results from Supabase; trying the app's local backup instead: {exc}")
     if not RESULTS_FILE.exists():
         return pd.DataFrame(), 0, None
     try:
@@ -136,11 +269,20 @@ with c1:
                     st.session_state.scan_time = scan_timestamp
                     try:
                         save_scan_results(df, count, scan_timestamp)
-                        st.success(f"Kept {len(df):,} stock results and saved the latest scan.")
+                        try:
+                            scan_id = save_supabase_results(df, count, scan_timestamp)
+                            st.success(f"Saved {len(df):,} stocks to Supabase. Scan ID: {scan_id[:8]}…")
+                        except Exception as db_exc:
+                            st.warning(f"The scan is saved in the app's local backup, but Supabase could not save it: {db_exc}")
                     except Exception as save_exc:
                         # Keep results in session even if the server filesystem
                         # rejects a write; never clear the visible table.
-                        st.warning(f"Stocks are still displayed for this session, but the server could not save a checkpoint: {save_exc}")
+                        st.warning(f"Stocks are still displayed for this session, but the local backup could not be saved: {save_exc}")
+                        try:
+                            scan_id = save_supabase_results(df, count, scan_timestamp)
+                            st.success(f"Saved {len(df):,} stocks to Supabase. Scan ID: {scan_id[:8]}…")
+                        except Exception as db_exc:
+                            st.error(f"Supabase backup also failed: {db_exc}")
                 elif not st.session_state.rankings.empty:
                     st.warning("This scan returned no usable rows. Your previous saved stock results have been kept; they were not overwritten.")
                 else:
