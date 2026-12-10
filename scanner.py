@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import time
+import hashlib
 from typing import Any
 
 import pandas as pd
@@ -119,34 +120,63 @@ def _symbols_from_nasdaq_screener(max_symbols: int | None = None) -> list[str]:
 def get_us_universe(max_symbols: int | None = None) -> list[str]:
     """
     Build a broad US-listed common-stock universe.
-
-    Nasdaq Trader's two official symbol-directory files are the primary source.
-    Nasdaq's screener feed is then merged in to fill gaps. This avoids treating
-    a short/partial screener response (for example, only a few dozen symbols)
-    as the entire US market.
+    Select stocks across the alphabet instead of starting with A tickers.
     """
     try:
         directory_symbols = _symbols_from_nasdaq_trader(max_symbols=None)
     except (requests.RequestException, ValueError, TypeError, IndexError):
         directory_symbols = []
+
     screener_symbols = _symbols_from_nasdaq_screener(max_symbols=None)
 
-    symbols: list[str] = []
-    seen: set[str] = set()
+    symbols = []
+    seen = set()
+
     for symbol in directory_symbols + screener_symbols:
         cleaned = _clean_symbol(symbol)
         if cleaned and cleaned not in seen:
             seen.add(cleaned)
             symbols.append(cleaned)
-            if max_symbols and len(symbols) >= max_symbols:
-                return symbols
 
-    if symbols:
-        return symbols
-    raise RuntimeError(
-        "Could not retrieve US stock symbols from Nasdaq Trader or Nasdaq. "
-        "Check the app's network access and try again later."
+    if not symbols:
+        raise RuntimeError(
+            "Could not retrieve US stock symbols from Nasdaq Trader or Nasdaq. "
+            "Check the app's network access and try again later."
+        )
+
+    buckets = {letter: [] for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"}
+    other = []
+
+    for symbol in symbols:
+        first = symbol[0]
+        if first in buckets:
+            buckets[first].append(symbol)
+        else:
+            other.append(symbol)
+
+    for letter in buckets:
+        buckets[letter].sort(
+            key=lambda item: hashlib.sha256(item.encode()).hexdigest()
+        )
+
+    other.sort(
+        key=lambda item: hashlib.sha256(item.encode()).hexdigest()
     )
+
+    ordered = []
+    longest = max(len(items) for items in buckets.values())
+
+    for index in range(longest):
+        for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
+            if index < len(buckets[letter]):
+                ordered.append(buckets[letter][index])
+
+    ordered.extend(other)
+
+    if max_symbols is not None and max_symbols > 0:
+        return ordered[:max_symbols]
+
+    return ordered
 
 
 def _num(info: dict[str, Any], key: str) -> float | None:
