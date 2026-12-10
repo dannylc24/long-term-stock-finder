@@ -1,0 +1,68 @@
+name: Background stock scan
+
+on:
+  workflow_dispatch:
+    inputs:
+      scan_id:
+        description: "Unique scan ID created by the dashboard"
+        required: true
+        type: string
+      scan_size:
+        description: "Maximum number of symbols to scan"
+        required: true
+        type: choice
+        options:
+          - "250"
+          - "500"
+          - "1000"
+          - "2500"
+          - "5000"
+      provider:
+        description: "Fundamentals provider"
+        required: true
+        type: choice
+        options:
+          - "Finnhub"
+          - "Yahoo Finance"
+      pause:
+        description: "Pause between symbols in seconds"
+        required: true
+        type: string
+        default: "0"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: long-term-stock-finder-background-scan
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      SCAN_ID: ${{ inputs.scan_id }}
+      SCAN_SIZE: ${{ inputs.scan_size }}
+      PROVIDER: ${{ inputs.provider }}
+      SCAN_PAUSE: ${{ inputs.pause }}
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+      FINNHUB_API_KEY: ${{ secrets.FINNHUB_API_KEY }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run background stock scan
+        run: python scan_worker.py
